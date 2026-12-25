@@ -1,0 +1,13 @@
+{
+    "name": "nextcloud/expenses",
+    "type": "project",
+    "license": "AGPL-3.0-or-later",
+    "require": {
+        "php": ">=8.1"
+    },
+    "autoload": {
+        "psr-4": {
+            "OCA\\Expenses\\": "lib/"
+        }
+    }
+}

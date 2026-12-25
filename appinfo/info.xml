@@ -1,0 +1,38 @@
+<?xml version="1.0"?>
+<info xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:noNamespaceSchemaLocation="https://apps.nextcloud.com/schema/apps/info.xsd">
+    <id>expenses</id>
+    <name>Expenses</name>
+    <summary>Expense management with invoice OCR</summary>
+    <description><![CDATA[Manage projects, periods, and invoices. Upload invoices to a Group Folder and extract data with OCR.]]></description>
+    <version>0.1.9</version>
+    <licence>agpl</licence>
+    <author mail="expenses@example.com" homepage="https://example.com">Expenses</author>
+    <namespace>Expenses</namespace>
+    <category>organization</category>
+    <bugs>https://example.com</bugs>
+    <dependencies>
+        <php min-version="8.1"/>
+        <database min-version="9.4">pgsql</database>
+        <database>sqlite</database>
+        <database min-version="5.5">mysql</database>
+        <nextcloud min-version="25" max-version="34"/>
+        <app>groupfolders</app>
+    </dependencies>
+    <repair-steps>
+        <install>
+            <step>OCA\Expenses\Repair\CreateExpensesGroupAndFolder</step>
+        </install>
+        <post-migration>
+            <step>OCA\Expenses\Repair\CreateExpensesGroupAndFolder</step>
+            <step>OCA\Expenses\Repair\SyncExpensesFolderAcls</step>
+        </post-migration>
+    </repair-steps>
+    <navigations>
+        <navigation>
+            <name>Expenses</name>
+            <route>expenses.page.index</route>
+            <icon>expenses.png</icon>
+        </navigation>
+    </navigations>
+</info>
