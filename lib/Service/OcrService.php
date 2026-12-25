@@ -82,11 +82,18 @@ class OcrService {
 		return implode("\n", $parts);
 	}
 
+	private function shell(string $command): string {
+		if (!function_exists('shell_exec')) {
+			throw new \RuntimeException('shell_exec() is disabled in PHP; enable it for invoice OCR to work');
+		}
+		return (string)shell_exec($command);
+	}
+
 	private function convertPdfToImages(string $inputFile, string $tmpDir): array {
 		$outputBase = $tmpDir . '/page';
-		$pdftoppm = shell_exec('which pdftoppm 2>/dev/null');
+		$pdftoppm = $this->shell('which pdftoppm 2>/dev/null');
 		if ($pdftoppm) {
-			shell_exec('pdftoppm -png -r 150 ' . escapeshellarg($inputFile) . ' ' . escapeshellarg($outputBase) . ' 2>/dev/null');
+			$this->shell('pdftoppm -png -r 150 ' . escapeshellarg($inputFile) . ' ' . escapeshellarg($outputBase) . ' 2>/dev/null');
 			$images = glob($tmpDir . '/page-*.png');
 			if (!empty($images)) {
 				sort($images);
@@ -94,9 +101,9 @@ class OcrService {
 			}
 		}
 
-		$convert = shell_exec('which convert 2>/dev/null');
+		$convert = $this->shell('which convert 2>/dev/null');
 		if ($convert) {
-			shell_exec('convert -density 150 ' . escapeshellarg($inputFile) . ' ' . escapeshellarg($tmpDir . '/page.png') . ' 2>/dev/null');
+			$this->shell('convert -density 150 ' . escapeshellarg($inputFile) . ' ' . escapeshellarg($tmpDir . '/page.png') . ' 2>/dev/null');
 			$images = glob($tmpDir . '/page-*.png');
 			if (!empty($images)) {
 				sort($images);
@@ -134,7 +141,7 @@ class OcrService {
 		$tmpFile = tempnam(sys_get_temp_dir(), 'exp_ocr_');
 		file_put_contents($tmpFile, $fileContent);
 		$cmd = 'tesseract ' . escapeshellarg($tmpFile) . ' stdout 2>/dev/null';
-		$output = shell_exec($cmd);
+		$output = $this->shell($cmd);
 		unlink($tmpFile);
 		return trim($output ?: '');
 	}
@@ -167,8 +174,14 @@ class OcrService {
 	private function parseFields(string $raw): array {
 		$raw = $this->normalizeInvoiceText($raw);
 		$lines = array_values(array_filter(array_map('trim', explode("\n", $raw))));
-		$total = $this->extractLabeledAmount($raw, ['total', 'grand total', 'total amount', 'tota', 'amount chargeable', 'chargeable', 'مبلغ الاجمالي', 'اﻹجمالي', 'الإجمالي'], true, ['subtotal']);
+		$total = $this->extractLabeledAmount($raw, ['balance due', 'total due', 'grand total', 'total amount', 'amount due'], true);
+		if ($total === null) {
+			$total = $this->extractLabeledAmount($raw, ['total', 'tota', 'amount chargeable', 'chargeable', 'مبلغ الاجمالي', 'اﻹجمالي', 'الإجمالي'], true, ['subtotal', 'sub total']);
+		}
 		$vat = $this->extractLabeledAmount($raw, ['tax amount', 'vat', 'iva', 'cuota', 'impuesto', 'impuestos', 'tax', 'ضريبة', 'الضريبة']);
+		if ($vat === null) {
+			$vat = $this->extractVatFromRateLines($raw);
+		}
 		if ($total !== null && $vat !== null) {
 			$amount = round($total - $vat, 2);
 		} elseif ($total !== null) {
@@ -216,31 +229,27 @@ class OcrService {
 		$invoiceNumber = $this->extractInvoiceNumber($raw);
 		$vendor = null;
 		$description = null;
+		$vendorIndex = null;
 		foreach ($lines as $i => $line) {
-			$letterCount = strlen(preg_replace('/[^A-Za-z]/', '', $line));
-			if ($letterCount < 6 || strtoupper($line) !== $line || preg_match('/\d/', $line)) {
-				continue;
+			$candidate = $this->cleanVendorCandidate($line);
+			if ($candidate !== null) {
+				$vendor = $candidate;
+				$vendorIndex = $i;
+				break;
 			}
-			$vendorLines = [$line];
-			$j = $i + 1;
-			while ($j < count($lines)) {
-				$next = $lines[$j];
-				$nextLetters = strlen(preg_replace('/[^A-Za-z]/', '', $next));
-				if ($nextLetters >= 4 && preg_match('/[A-Za-z]/', $next) && strtoupper($next) === $next && !preg_match('/\d/', $next)) {
-					$vendorLines[] = $next;
-					$j++;
-				} else {
-					break;
-				}
-			}
-			$vendor = implode(' ', $vendorLines);
+		}
+		if ($vendorIndex !== null) {
 			$descLines = [];
-			while ($j < count($lines) && count($descLines) < 3) {
-				$candidate = $lines[$j];
+			$skipLabels = ['BILL TO', 'SHIP TO', 'INVOICE DETAILS', 'TAX INVOICE', 'INVOICE'];
+			for ($j = $vendorIndex + 1; $j < count($lines) && count($descLines) < 3; $j++) {
+				$candidate = trim($lines[$j]);
 				$candidateLetters = strlen(preg_replace('/[^A-Za-z]/', '', $candidate));
-				if ($candidateLetters >= 4 && preg_match('/[A-Za-z]/', $candidate) && strtoupper($candidate) === strtoupper($candidate) && !preg_match('/\d/', $candidate)) {
+				if ($candidateLetters >= 4
+					&& preg_match('/[A-Za-z]/', $candidate)
+					&& $candidate === strtoupper($candidate)
+					&& !preg_match('/\d/', $candidate)
+					&& !in_array($candidate, $skipLabels, true)) {
 					$descLines[] = $candidate;
-					$j++;
 				} else {
 					break;
 				}
@@ -248,7 +257,6 @@ class OcrService {
 			if ($descLines) {
 				$description = implode(' ', $descLines);
 			}
-			break;
 		}
 		return [
 			'amount' => $amount,
@@ -262,8 +270,31 @@ class OcrService {
 	}
 
 	private function extractInvoiceNumber(string $text): ?string {
-		foreach (explode("\n", $text) as $line) {
-			if (preg_match('/(?:invoice(?:\s+ne)?|inv|bill|\bno\b|ne|#)\s*[#:.\-]*\s*([A-Z0-9][A-Z0-9\/\.\-]*)/i', $line, $m)
+		$lines = array_values(array_filter(array_map('trim', explode("\n", $text))));
+		$skip = '/licen[cs]e|trn\b|vat\s*(?:no|#)|p\.?o\.?\s*box|phone|tel\b|whatsapp|iban|swift|due\s*date|invoice\s*date/i';
+		foreach ($lines as $line) {
+			if (preg_match($skip, $line)) {
+				continue;
+			}
+			if (preg_match('/\binvoice\b\s+(?:no\.?|n[o°º]\.?|number|num\.?|#)?\s*[:#.\-]*\s*([A-Z0-9][A-Z0-9\/.\-]*)/i', $line, $m)
+				&& preg_match('/\d/', $m[1])) {
+				return rtrim($m[1], '.-/');
+			}
+		}
+		foreach ($lines as $line) {
+			if (preg_match($skip, $line)) {
+				continue;
+			}
+			if (preg_match('/\b(?:#\s*|INV[- ]?)([A-Z0-9][A-Z0-9\/.\-]*\d[A-Z0-9\/.\-]*)/i', $line, $m)) {
+				$candidate = rtrim((str_starts_with(strtoupper($m[0]), '#') ? $m[1] : ltrim($m[0])), '.-/');
+				return $candidate;
+			}
+		}
+		foreach ($lines as $line) {
+			if (preg_match($skip, $line)) {
+				continue;
+			}
+			if (preg_match('/\b(?:no\.?|ne|#)\s*[:#.\-]*\s*([A-Z0-9][A-Z0-9\/.\-]*)/i', $line, $m)
 				&& preg_match('/\d/', $m[1])) {
 				$candidate = rtrim($m[1], '.-/');
 				if (strlen($candidate) >= 2) {
@@ -272,6 +303,26 @@ class OcrService {
 			}
 		}
 		return null;
+	}
+
+	private function cleanVendorCandidate(string $line): ?string {
+		$line = trim($line);
+		$line = preg_replace('/\b[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}\b/', '', $line);
+		$line = preg_replace('/\+?\d[\d\s().\-]{5,}\d/', '', $line);
+		$line = trim(preg_replace('/\s{2,}/', ' ', (string)$line));
+		if ($line === '') {
+			return null;
+		}
+		$letters = strlen(preg_replace('/[^A-Za-z]/', '', $line));
+		if ($letters < 6 || preg_match('/\d/', $line) || $line !== strtoupper($line)) {
+			return null;
+		}
+		$norm = trim(preg_replace('/\s+/', ' ', preg_replace('/[^A-Z ]/', '', $line)));
+		$stop = ['INVOICE', 'TAX INVOICE', 'RECEIPT', 'BILL', 'BILL TO', 'SHIP TO', 'TOTAL', 'SUB TOTAL', 'TAX', 'VAT', 'AMOUNT', 'DATE', 'CUSTOMER', 'DESCRIPTION'];
+		if (in_array($norm, $stop, true)) {
+			return null;
+		}
+		return $line;
 	}
 
 	private function extractAmount(string $text): ?float {
@@ -392,21 +443,85 @@ class OcrService {
 		return false;
 	}
 
+	/**
+	 * Sum tax amounts that precede a standalone tax-rate line (table layout
+	 * where OCR emits the amount and "5.00%" on separate lines).
+	 */
+	private function extractVatFromRateLines(string $text): ?float {
+		$lines = array_values(array_filter(array_map('trim', explode("\n", $text))));
+		$sum = 0.0;
+		$found = false;
+		$count = count($lines);
+		for ($i = 1; $i < $count; $i++) {
+			if (!preg_match('/^(\d{1,2}(?:[.,]\d+)?)\s*%$/', $lines[$i], $rateMatch)) {
+				continue;
+			}
+			$rate = (float)str_replace(',', '.', $rateMatch[1]);
+			if ($rate <= 0 || $rate > 30) {
+				continue;
+			}
+			for ($k = $i - 1; $k >= max(0, $i - 2); $k--) {
+				if (preg_match('/^[^\p{L}]*\d[\d\s.,]*$/u', $lines[$k])) {
+					$values = $this->parseAmountCandidates($lines[$k]);
+					if (count($values) === 1) {
+						$sum += $values[0];
+						$found = true;
+					}
+					break;
+				}
+			}
+		}
+		return $found ? round($sum, 2) : null;
+	}
+
 	private function extractDate(string $text): ?string {
-		$patterns = [
-			'/\b(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})\b/',
-			'/\b(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})\b/',
-		];
-		foreach ($patterns as $pattern) {
-			if (preg_match($pattern, $text, $m)) {
-				return $this->normalizeDate($m[0]);
+		$lines = array_values(array_filter(array_map('trim', explode("\n", $text))));
+		foreach ($lines as $line) {
+			if (preg_match('/invoice\s*date|fecha\s*(?:de\s*)?factura/i', $line)) {
+				$date = $this->parseDateLine($line);
+				if ($date !== null) {
+					return $date;
+				}
+			}
+		}
+		foreach ($lines as $line) {
+			$date = $this->parseDateLine($line);
+			if ($date !== null) {
+				return $date;
 			}
 		}
 		return null;
 	}
 
-	private function normalizeDate(string $date): ?string {
-		$ts = strtotime($date);
-		return $ts ? date('Y-m-d', $ts) : null;
+	private function parseDateLine(string $line): ?string {
+		if (preg_match('/\b(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})\b/', $line, $m)) {
+			$year = (int)$m[1];
+			$month = (int)$m[2];
+			$day = (int)$m[3];
+			if (checkdate($month, $day, $year)) {
+				return sprintf('%04d-%02d-%02d', $year, $month, $day);
+			}
+		}
+		if (preg_match('/\b(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{2,4})\b/', $line, $m)) {
+			$first = (int)$m[1];
+			$second = (int)$m[2];
+			$year = (int)$m[3];
+			if ($year < 100) {
+				$year += 2000;
+			}
+			if ($first <= 31 && $second <= 12 && checkdate($second, $first, $year)) {
+				return sprintf('%04d-%02d-%02d', $year, $second, $first);
+			}
+			if ($second <= 31 && $first <= 12 && checkdate($first, $second, $year)) {
+				return sprintf('%04d-%02d-%02d', $year, $first, $second);
+			}
+		}
+		if (preg_match('/\b(\d{1,2})\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?,?\s+(\d{4})\b/i', $line, $m)) {
+			$ts = strtotime($m[1] . ' ' . $m[2] . ' ' . $m[3]);
+			if ($ts) {
+				return date('Y-m-d', $ts);
+			}
+		}
+		return null;
 	}
 }
